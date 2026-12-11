@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Hold</title>
+<meta name="claude:search" content="Hold is a small interactive pixel artwork. Press and hold anywhere on a dark screen and a glowing pixel colony grows under your finger for as long as you stay; a counter names how long you have held. A second finger or a friend grows another colony in a different colour, and where two colonies touch their colours seep into each other. A generative art toy, touch sketch, creative coding piece.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Silkscreen&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* layout: one full-screen pixel field; title top-left, two small controls top-right, the hold counter low and centred. Single night theme by choice. */
+:root{
+  color-scheme:dark;
+  --night:#0d0b14;
+  --ink:#efe9dc;
+  --dim:#8f89a3;
+  --line:#3a3550;
+  --panel:rgba(13,11,20,.72);
+  --f-display:"Silkscreen","IBM Plex Mono",ui-monospace,monospace;
+  --f-body:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{
+  background:var(--night);color:var(--ink);font-family:var(--f-body);font-size:13px;
+  overflow:hidden;position:relative;
+  -webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;
+}
+canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:pointer;outline:none}
+canvas:focus-visible{box-shadow:inset 0 0 0 2px var(--ink)}
+.hud{position:absolute;pointer-events:none}
+.title{top:18px;left:18px;display:grid;gap:6px;max-width:60%}
+.title h1{margin:0;font-family:var(--f-display);font-weight:400;font-size:clamp(26px,7vw,40px);line-height:1;letter-spacing:.02em}
+.title p{margin:0;color:var(--dim);line-height:1.5}
+.controls{top:18px;right:18px;display:flex;gap:8px;pointer-events:auto}
+button{
+  font:400 11px var(--f-display);letter-spacing:.06em;color:var(--ink);background:var(--panel);
+  border:1px solid var(--line);border-radius:2px;padding:8px 10px;cursor:pointer;
+}
+button:hover{border-color:var(--ink)}
+button:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.status{left:16px;right:16px;bottom:max(28px,6%);display:grid;gap:8px;justify-items:center;text-align:center}
+#count{font-family:var(--f-display);font-size:clamp(20px,5.6vw,30px);line-height:1.15;min-height:1.15em;text-shadow:0 0 12px var(--night),0 0 3px var(--night)}
+#note{color:var(--dim);min-height:1.5em;text-shadow:0 0 8px var(--night),0 0 2px var(--night)}
+</style>
+</head>
+<body>
+<canvas id="field" tabindex="0" aria-label="Pixel field. Press and hold anywhere to grow a colony. With the keyboard, hold Space."></canvas>
+
+<div class="hud title">
+  <h1>[hold]</h1>
+  <p>Press and hold. It grows while you stay.</p>
+</div>
+
+<div class="hud controls">
+  <button type="button" id="soundBtn" aria-pressed="true">sound on</button>
+  <button type="button" id="clearBtn">clear</button>
+</div>
+
+<div class="hud status" aria-live="polite">
+  <div id="count"></div>
+  <div id="note"></div>
+</div>
+
+<script>
+(function(){
+"use strict";
+var canvas = document.getElementById("field");
+var ctx = canvas.getContext("2d");
+var countEl = document.getElementById("count");
+var noteEl = document.getElementById("note");
+var soundBtn = document.getElementById("soundBtn");
+var clearBtn = document.getElementById("clearBtn");
+var calm = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+var NIGHT = [13,11,20], DUST = [27,23,40];
+var HUES = [338,172,46,264,20,212];
+var DIRS = [[1,0],[-1,0],[0,1],[0,-1]];
+
+var cols = 0, rows = 0, N = 0, cell = 6, dpr = 1;
+var owner, cr, cg, cb, born, dist, thread, grain;
+var off = document.createElement("canvas"), offCtx = off.getContext("2d"), img;
+var colonies = [], touches = new Map(), meets = new Set();
+var T = 0, quiet = false, hueStart = (Math.random()*HUES.length)|0;
+var flashText = "", flashUntil = 0;
+
+function hsl(h,s,l){
+  s/=100; l/=100;
+  var k=function(n){return (n+h/30)%12;}, a=s*Math.min(l,1-l);
+  var f=function(n){return l-a*Math.max(-1,Math.min(k(n)-3,Math.min(9-k(n),1)));};
+  return [f(0)*255,f(8)*255,f(4)*255];
+}
+
+/* ---------- grid ---------- */
+function resize(){
+  var w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w || !h) return;
+  dpr = Math.min(window.devicePixelRatio||1, 2);
+  canvas.width = Math.round(w*dpr); canvas.height = Math.round(h*dpr);
+  var c = Math.max(4, Math.round(Math.min(w,h)/88));
+  var nc = Math.ceil(w/c), nr = Math.ceil(h/c);
+  if (nc===cols && nr===rows && c===cell) return;
+  var old = owner ? {cols:cols,rows:rows,owner:owner,cr:cr,cg:cg,cb:cb,born:born,dist:dist,thread:thread} : null;
+  cols = nc; rows = nr; cell = c; N = cols*rows;
+  owner = new Int16Array(N).fill(-1);
+  cr = new Float32Array(N); cg = new Float32Array(N); cb = new Float32Array(N);
+  born = new Float32Array(N); dist = new Float32Array(N); thread = new Uint8Array(N);
+  grain = new Float32Array(N);
+  for (var i=0;i<N;i++) grain[i] = Math.random();
+  off.width = cols; off.height = rows; img = offCtx.createImageData(cols, rows);
+  colonies.forEach(function(c){ c.frontier = []; c.tips = []; });
+  if (old){
+    var mc = Math.min(cols, old.cols), mr = Math.min(rows, old.rows);
+    for (var y=0;y<mr;y++) for (var x=0;x<mc;x++){
+      var a = y*old.cols+x, b = y*cols+x;
+      owner[b]=old.owner[a]; cr[b]=old.cr[a]; cg[b]=old.cg[a]; cb[b]=old.cb[a];
+      born[b]=old.born[a]; dist[b]=old.dist[a]; thread[b]=old.thread[a];
+    }
+    for (var j=0;j<N;j++) if (owner[j]>=0 && hasOpen(j)) colonies[owner[j]].frontier.push(j);
+  }
+}
+function hasOpen(i){
+  var x = i%cols, y = (i/cols)|0;
+  return (x+1<cols && owner[i+1]<0) || (x>0 && owner[i-1]<0) || (y+1<rows && owner[i+cols]<0) || (y>0 && owner[i-cols]<0);
+}
+
+/* ---------- colonies ---------- */
+function newColony(gx,gy){
+  var hue = HUES[(hueStart + colonies.length) % HUES.length] + (Math.random()*14-7);
+  var c = {id:colonies.length, rgb:hsl((hue+360)%360,72,62), frontier:[], tips:[], cx:gx, cy:gy, tipAcc:0, spawnAcc:0, tone:colonies.length};
+  colonies.push(c);
+  return c;
+}
+function claim(c,i,x,y,isThread){
+  owner[i]=c.id; cr[i]=c.rgb[0]; cg[i]=c.rgb[1]; cb[i]=c.rgb[2];
+  born[i]=T; dist[i]=Math.hypot(x-c.cx,y-c.cy); thread[i]=isThread?1:0;
+}
+function noteMeet(a,b){
+  var key = a<b ? a*4096+b : b*4096+a;
+  if (meets.has(key)) return;
+  meets.add(key);
+  if (quiet) return;
+  flashText = "you met. the colours are seeping."; flashUntil = T+4;
+  bell();
+}
+function grow(c,budget){
+  var f = c.frontier, tries = 0, limit = budget*8+8;
+  while (budget>0 && f.length && tries<limit){
+    tries++;
+    var k = (Math.random()*f.length)|0, i = f[k], x = i%cols, y = (i/cols)|0, open = 0, d, nx, ny, j;
+    for (d=0;d<4;d++){
+      nx = x+DIRS[d][0]; ny = y+DIRS[d][1];
+      if (nx<0||ny<0||nx>=cols||ny>=rows) continue;
+      j = ny*cols+nx;
+      if (owner[j]<0) open++; else if (owner[j]!==c.id) noteMeet(c.id, owner[j]);
+    }
+    if (!open){ f[k]=f[f.length-1]; f.pop(); continue; }
+    d = (Math.random()*4)|0; nx = x+DIRS[d][0]; ny = y+DIRS[d][1];
+    if (nx<0||ny<0||nx>=cols||ny>=rows) continue;
+    j = ny*cols+nx;
+    if (owner[j]>=0) continue;
+    if (Math.random() > 0.22+0.78*grain[j]) continue;
+    claim(c,j,nx,ny,false); f.push(j); budget--;
+  }
+}
+function stepTips(c,dt){
+  c.spawnAcc += dt;
+  if (c.spawnAcc>0.38 && c.frontier.length && c.tips.length<36){
+    c.spawnAcc = 0;
+    var i = c.frontier[(Math.random()*c.frontier.length)|0], x = i%cols, y = (i/cols)|0;
+    c.tips.push({x:x, y:y, a:Math.atan2(y-c.cy, x-c.cx)+(Math.random()-0.5)*1.2, life:16+Math.random()*30});
+  }
+  c.tipAcc += dt*15;
+  while (c.tipAcc>=1){
+    c.tipAcc -= 1;
+    for (var n=c.tips.length-1;n>=0;n--){
+      var t = c.tips[n];
+      t.a += (Math.random()-0.5)*0.7; t.x += Math.cos(t.a); t.y += Math.sin(t.a); t.life--;
+      var ix = Math.round(t.x), iy = Math.round(t.y), dead = t.life<=0;
+      if (ix<0||iy<0||ix>=cols||iy>=rows) dead = true;
+      else {
+        var j = iy*cols+ix;
+        if (owner[j]<0){ claim(c,j,ix,iy,true); if (Math.random()<0.2) c.frontier.push(j); }
+        else if (owner[j]!==c.id){ noteMeet(c.id, owner[j]); dead = true; }
+      }
+      if (!dead && Math.random()<0.035 && c.tips.length<36)
+        c.tips.push({x:t.x, y:t.y, a:t.a+(Math.random()<0.5?-0.8:0.8), life:t.life*0.7});
+      if (dead) c.tips.splice(n,1);
+    }
+  }
+}
+/* neighbouring cells trade a little colour every frame, so a border between two colonies blurs into both of them */
+function seep(dt){
+  var k = Math.min(0.2, 6*dt)*0.5, i, j, d, x, y;
+  for (y=0;y<rows;y++) for (x=0;x<cols;x++){
+    i = y*cols+x;
+    if (owner[i]<0) continue;
+    if (x+1<cols && owner[i+1]>=0){ j=i+1;
+      d=(cr[j]-cr[i])*k; cr[i]+=d; cr[j]-=d; d=(cg[j]-cg[i])*k; cg[i]+=d; cg[j]-=d; d=(cb[j]-cb[i])*k; cb[i]+=d; cb[j]-=d; }
+    if (y+1<rows && owner[i+cols]>=0){ j=i+cols;
+      d=(cr[j]-cr[i])*k; cr[i]+=d; cr[j]-=d; d=(cg[j]-cg[i])*k; cg[i]+=d; cg[j]-=d; d=(cb[j]-cb[i])*k; cb[i]+=d; cb[j]-=d; }
+  }
+}
+function step(dt){
+  T += dt;
+  var scale = N/14000;
+  touches.forEach(function(t){
+    var held = T-t.start;
+    t.acc += scale*(50+26*Math.min(held,20))*dt;
+    var whole = t.acc|0; t.acc -= whole;
+    grow(t.col, whole);
+    stepTips(t.col, dt);
+  });
+  if (meets.size) seep(dt);
+}
+
+/* ---------- holding ---------- */
+function press(id,px,py){
+  var gx = Math.max(0,Math.min(cols-1,(px/cell)|0)), gy = Math.max(0,Math.min(rows-1,(py/cell)|0)), i = gy*cols+gx, c;
+  if (owner[i]>=0) c = colonies[owner[i]];
+  else { c = newColony(gx,gy); claim(c,i,gx,gy,false); c.frontier.push(i); }
+  touches.set(id,{col:c, start:T, acc:0, x:px, y:py, voice:quiet?null:startVoice(c.tone)});
+}
+function release(id){
+  var t = touches.get(id);
+  if (!t) return;
+  touches.delete(id);
+  stopVoice(t.voice);
+  if (!quiet && T>=flashUntil){ flashText = "held for "+Math.max(1,Math.round(T-t.start))+"s"; flashUntil = T+3; }
+}
+function word(s){
+  return s<2 ? "hello" : s<6 ? "stay" : s<12 ? "a little longer" : s<20 ? "almost a hug" : "this is a hug";
+}
+canvas.addEventListener("pointerdown", function(e){
+  e.preventDefault();
+  try{ canvas.setPointerCapture(e.pointerId); }catch(err){}
+  var r = canvas.getBoundingClientRect();
+  press(e.pointerId, e.clientX-r.left, e.clientY-r.top);
+});
+canvas.addEventListener("pointermove", function(e){
+  var t = touches.get(e.pointerId); if (!t) return;
+  var r = canvas.getBoundingClientRect(); t.x = e.clientX-r.left; t.y = e.clientY-r.top;
+});
+["pointerup","pointercancel","lostpointercapture"].forEach(function(n){
+  canvas.addEventListener(n, function(e){ release(e.pointerId); });
+});
+canvas.addEventListener("contextmenu", function(e){ e.preventDefault(); });
+canvas.addEventListener("keydown", function(e){
+  if ((e.key===" "||e.key==="Enter") && !e.repeat){ e.preventDefault(); press("key", canvas.clientWidth/2, canvas.clientHeight/2); }
+});
+canvas.addEventListener("keyup", function(e){ if (e.key===" "||e.key==="Enter") release("key"); });
+window.addEventListener("blur", function(){ Array.from(touches.keys()).forEach(release); });
+
+clearBtn.addEventListener("click", function(){
+  Array.from(touches.keys()).forEach(release);
+  owner.fill(-1); thread.fill(0);
+  colonies = []; meets.clear(); flashUntil = 0;
+  hueStart = (Math.random()*HUES.length)|0;
+});
+
+/* ---------- sound: one soft voice per hold, a bell when two colonies meet ---------- */
+var audio = null, soundOn = true, NOTES = [196,246.94,293.66,329.63,392,440];
+function getAudio(){
+  if (!soundOn) return null;
+  try{
+    if (!audio){ var AC = window.AudioContext||window.webkitAudioContext; if (!AC) return null; audio = new AC(); }
+    if (audio.state==="suspended") audio.resume();
+    return audio;
+  }catch(err){ return null; }
+}
+function startVoice(n){
+  var a = getAudio(); if (!a) return null;
+  try{
+    var g = a.createGain(), o1 = a.createOscillator(), o2 = a.createOscillator(), f = NOTES[n%NOTES.length];
+    o1.type = "sine"; o1.frequency.value = f; o2.type = "triangle"; o2.frequency.value = f*2.005;
+    var g2 = a.createGain(); g2.gain.value = 0.18;
+    o1.connect(g); o2.connect(g2); g2.connect(g); g.connect(a.destination);
+    g.gain.setValueAtTime(0.0001, a.currentTime);
+    g.gain.linearRampToValueAtTime(0.07, a.currentTime+2.5);
+    o1.start(); o2.start();
+    return {g:g, o:[o1,o2]};
+  }catch(err){ return null; }
+}
+function stopVoice(v){
+  if (!v || !audio) return;
+  try{
+    var now = audio.currentTime;
+    v.g.gain.cancelScheduledValues(now); v.g.gain.setValueAtTime(Math.max(v.g.gain.value,0.0001), now);
+    v.g.gain.exponentialRampToValueAtTime(0.0001, now+1.2);
+    v.o.forEach(function(o){ o.stop(now+1.3); });
+  }catch(err){}
+}
+function bell(){
+  var a = getAudio(); if (!a) return;
+  try{
+    [783.99,1174.66].forEach(function(f,n){
+      var o = a.createOscillator(), g = a.createGain(), t0 = a.currentTime+n*0.12;
+      o.type = "sine"; o.frequency.value = f; o.connect(g); g.connect(a.destination);
+      g.gain.setValueAtTime(0.0001,t0); g.gain.linearRampToValueAtTime(0.06,t0+0.02); g.gain.exponentialRampToValueAtTime(0.0001,t0+1.8);
+      o.start(t0); o.stop(t0+1.9);
+    });
+  }catch(err){}
+}
+soundBtn.addEventListener("click", function(){
+  soundOn = !soundOn;
+  soundBtn.textContent = soundOn ? "sound on" : "sound off";
+  soundBtn.setAttribute("aria-pressed", String(soundOn));
+  if (!soundOn) touches.forEach(function(t){ stopVoice(t.voice); t.voice = null; });
+});
+
+/* ---------- drawing ---------- */
+function draw(){
+  var d = img.data, i, p, o, sh, fl, r, g, b;
+  for (i=0,p=0;i<N;i++,p+=4){
+    o = owner[i];
+    if (o<0){
+      var bg = grain[i]>0.988 ? DUST : NIGHT;
+      d[p]=bg[0]; d[p+1]=bg[1]; d[p+2]=bg[2]; d[p+3]=255; continue;
+    }
+    sh = 0.7+0.3*grain[i];
+    if (thread[i]) sh *= 1.15;
+    if (!calm){
+      sh *= 1+0.1*Math.sin(T*1.5-dist[i]*0.16);
+      fl = 1-(T-born[i])/0.7; if (fl<0) fl = 0;
+    } else fl = 0;
+    r = cr[i]*sh+255*fl*0.55; g = cg[i]*sh+255*fl*0.55; b = cb[i]*sh+255*fl*0.55;
+    d[p]=r>255?255:r; d[p+1]=g>255?255:g; d[p+2]=b>255?255:b; d[p+3]=255;
+  }
+  offCtx.putImageData(img,0,0);
+  ctx.imageSmoothingEnabled = false;
+  ctx.globalCompositeOperation = "source-over";
+  ctx.drawImage(off,0,0,cols*cell*dpr,rows*cell*dpr);
+  ctx.globalCompositeOperation = "lighter";
+  touches.forEach(function(t){
+    var held = T-t.start, rad = (46+Math.min(held,20)*4)*dpr, x = t.x*dpr, y = t.y*dpr, c = t.col.rgb;
+    var gr = ctx.createRadialGradient(x,y,0,x,y,rad);
+    gr.addColorStop(0,"rgba("+(c[0]|0)+","+(c[1]|0)+","+(c[2]|0)+",0.30)");
+    gr.addColorStop(1,"rgba("+(c[0]|0)+","+(c[1]|0)+","+(c[2]|0)+",0)");
+    ctx.fillStyle = gr; ctx.fillRect(x-rad,y-rad,rad*2,rad*2);
+  });
+  ctx.globalCompositeOperation = "source-over";
+}
+function label(){
+  var count = "", note = "";
+  if (touches.size){
+    var longest = 0;
+    touches.forEach(function(t){ longest = Math.max(longest, T-t.start); });
+    count = (touches.size>1 ? "together · " : "")+Math.floor(longest)+"s · "+word(longest);
+    if (T<flashUntil && flashText.indexOf("met")>=0) note = flashText;
+  } else if (T<flashUntil){
+    count = flashText.indexOf("met")>=0 ? "" : flashText;
+    note = flashText.indexOf("met")>=0 ? flashText : "";
+  } else {
+    note = colonies.length ? "Press again to keep growing. A second finger starts another." : "Press and hold anywhere.";
+  }
+  if (countEl.textContent!==count) countEl.textContent = count;
+  if (noteEl.textContent!==note) noteEl.textContent = note;
+}
+
+/* ---------- start: two example colonies that have already met, so the page is never empty ---------- */
+function example(){
+  var w = canvas.clientWidth, h = canvas.clientHeight, s;
+  quiet = true;
+  press("a", w*0.38, h*0.57);
+  for (s=0;s<60;s++) step(1/30);
+  press("b", w*0.62, h*0.43);
+  for (s=0;s<170;s++) step(1/30);
+  release("a"); release("b");
+  for (s=0;s<120;s++) step(1/30);
+  quiet = false;
+}
+var last = 0;
+function frame(ms){
+  var dt = Math.min(0.05, (ms-last)/1000 || 0); last = ms;
+  step(dt); draw(); label();
+  requestAnimationFrame(frame);
+}
+resize();
+window.addEventListener("resize", resize);
+example();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
